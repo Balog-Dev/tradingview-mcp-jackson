@@ -9,6 +9,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as chart from "./chart.js";
 import * as data from "./data.js";
+import * as health from "./health.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, "../../");
@@ -65,7 +66,28 @@ function loadRules(rulesPath) {
   );
 }
 
+async function waitForSymbolAndTimeframe(symbol, timeframe, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  const target = symbol.toUpperCase();
+  while (Date.now() < deadline) {
+    try {
+      const state = await chart.getState();
+      const symbolMatches = state?.symbol?.toUpperCase().includes(target);
+      const timeframeMatches = state?.resolution === timeframe;
+      if (symbolMatches && timeframeMatches) return true;
+    } catch (_) { /* transient — keep polling until the deadline */ }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return false;
+}
+
 export async function runBrief({ rules_path } = {}) {
+  // Gate on a real, verified-ready TradingView connection before touching the watchlist —
+  // launches TradingView automatically if it's down and waits for the chart to actually load
+  // (not just for CDP to respond). Throws with a specific reason instead of letting every
+  // symbol below fail silently into a "success: true" result full of per-symbol CDP errors.
+  await health.ensureReady();
+
   const { rules, path: loadedFrom } = loadRules(rules_path);
   const { watchlist = [], default_timeframe = "240" } = rules;
 
@@ -88,9 +110,13 @@ export async function runBrief({ rules_path } = {}) {
   for (const symbol of watchlist) {
     try {
       await chart.setSymbol({ symbol });
-      await new Promise((r) => setTimeout(r, 900));
       await chart.setTimeframe({ timeframe: default_timeframe });
-      await new Promise((r) => setTimeout(r, 900));
+      // chart.setSymbol()/setTimeframe() resolve once the API call is accepted, not once
+      // the chart has actually finished loading the new instrument — a fixed sleep here
+      // used to race with slower loads (network latency, system under load) and silently
+      // read stale state from the previous symbol. Poll until getState() actually reflects
+      // what we just asked for instead of guessing a delay.
+      await waitForSymbolAndTimeframe(symbol, default_timeframe);
 
       const [state, indicators, quote] = await Promise.all([
         chart.getState(),
