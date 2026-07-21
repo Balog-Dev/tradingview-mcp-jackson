@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__tradingview__chart_manage_indicator",
+      "mcp__tradingview2__chart_manage_indicator",
+      "mcp__tradingview__chart_set_symbol",
+      "mcp__tradingview__chart_set_timeframe",
+      "mcp__tradingview__batch_run",
+      "mcp__tradingview__screener_crypto",
+      "mcp__tradingview__draw_shape",
+      "mcp__tradingview2__chart_set_symbol",
+      "mcp__tradingview2__chart_set_timeframe",
+      "mcp__tradingview2__batch_run",
+      "mcp__tradingview2__draw_shape"
+    ]
+  }
+}
