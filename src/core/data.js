@@ -323,7 +323,30 @@ export async function getDepth() {
 
 export async function getStudyValues() {
   const data = await evaluate(`
-    (function() {
+    (async function() {
+      // Overlay-plot studies (EMA, SMA, VWAP, ...) only compute a Data Window value at an
+      // active chart crosshair — oscillators like RSI track the latest bar automatically, but
+      // overlays don't, so in a headless CDP session (no real mouse ever hovers the chart)
+      // their Data Window entries stay '∅' forever. A synthetic hover over the chart canvas
+      // forces TradingView to compute a crosshair position; the short wait after gives it a
+      // tick to recompute before we read dataWindowView() (it doesn't happen synchronously).
+      try {
+        var canvas = document.querySelector('canvas[data-name="pane-canvas"]') || document.querySelector('table.chart-markup-table canvas');
+        if (!canvas) {
+          var canvases = document.querySelectorAll('canvas');
+          canvas = canvases[canvases.length - 1];
+        }
+        if (canvas) {
+          var rect = canvas.getBoundingClientRect();
+          var x = rect.left + rect.width * 0.5;
+          var y = rect.top + rect.height * 0.5;
+          ['mouseover', 'mouseenter', 'mousemove'].forEach(function(type) {
+            canvas.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, view: window }));
+          });
+          await new Promise(function(r) { setTimeout(r, 100); });
+        }
+      } catch(e) { /* best-effort — fall through and read whatever values are available */ }
+
       var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
       var model = chart.model();
       var sources = model.model().dataSources();
@@ -353,7 +376,7 @@ export async function getStudyValues() {
       }
       return results;
     })()
-  `);
+  `, { awaitPromise: true });
   return { success: true, study_count: data?.length || 0, studies: data || [] };
 }
 
