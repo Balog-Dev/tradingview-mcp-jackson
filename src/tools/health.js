@@ -25,4 +25,12 @@ export function registerHealthTools(server) {
     try { return jsonResult(await core.launch({ port, kill_existing })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
+
+  server.tool('tv_ensure_ready', 'Block until TradingView is actually usable: launches it if not running, waits for a real tradingview.com tab to attach to CDP, and confirms the chart has loaded (not a signed-out shell). Throws a specific error if any stage times out.', {
+    port: z.coerce.number().optional().describe('CDP port (default 9222)'),
+    timeout_ms: z.coerce.number().optional().describe('Overall timeout in milliseconds (default 90000)'),
+  }, async ({ port, timeout_ms }) => {
+    try { return jsonResult(await core.ensureReady({ port, timeoutMs: timeout_ms })); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+  });
 }

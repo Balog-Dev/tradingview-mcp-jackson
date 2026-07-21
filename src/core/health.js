@@ -1,9 +1,9 @@
 /**
  * Core health/discovery/launch logic.
  */
-import { getClient, getTargetInfo, evaluate } from '../connection.js';
+import { getClient, getTargetInfo, evaluate, findChartTarget } from '../connection.js';
 import { existsSync } from 'fs';
-import { execSync, spawn } from 'child_process';
+import { execSync, execFileSync, spawn } from 'child_process';
 
 export async function healthCheck() {
   await getClient();
@@ -222,8 +222,12 @@ export async function launch({ port, kill_existing } = {}) {
     // Electron/Chromium shell and exposes the identical window.TradingViewApi, and a normal
     // browser accepts --remote-debugging-port just fine.
     try {
-      const psOut = execSync(
-        'powershell -NoProfile -NonInteractive -Command "(Get-AppxPackage -Name \'*TradingView*\' | Select-Object -First 1).PackageFullName"',
+      // execFileSync bypasses cmd.exe's shell parsing — nesting this -Command string through
+      // execSync (which shells out via cmd.exe on Windows) mangles the inner quotes and makes
+      // the lookup silently return nothing.
+      const psOut = execFileSync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', "(Get-AppxPackage -Name '*TradingView*' | Select-Object -First 1).PackageFullName"],
         { timeout: 8000 }
       ).toString().trim();
       if (psOut) {
@@ -261,6 +265,81 @@ export async function launch({ port, kill_existing } = {}) {
     success: true, platform, binary: tvPath, pid: childPid, cdp_port: cdpPort, cdp_ready: false,
     warning: 'TradingView launched but CDP not responding yet. It may still be loading. Try tv_health_check in a few seconds.',
   };
+}
+
+// Full readiness gate for automated callers (e.g. /brief): unlike healthCheck()/launch(),
+// which just report or spawn, this blocks until TradingView is actually usable — launching
+// it if needed, then waiting for a real tradingview.com tab to attach to CDP (launch()'s own
+// waitForCdp only confirms the browser's debug endpoint responds, not that the tab exists),
+// and finally confirming the chart JS has initialized and isn't sitting on a signed-out shell.
+// Throws a specific, human-readable error at whichever stage times out rather than returning
+// a soft { success: false } that a caller could accidentally treat as "good enough".
+export async function ensureReady({ port = 9222, timeoutMs = 90000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let method = 'already_running';
+
+  let target = await findChartTarget();
+
+  if (!target) {
+    method = 'launched';
+    const launchResult = await launch({ port });
+
+    while (!target && Date.now() < deadline) {
+      target = await findChartTarget();
+      if (target) break;
+      await new Promise(r => setTimeout(r, 1500));
+    }
+
+    if (!target) {
+      const secs = Math.round(timeoutMs / 1000);
+      throw new Error(
+        `TradingView launched (${launchResult.method || 'desktop'}, pid ${launchResult.pid}) but no tradingview.com ` +
+        `tab attached to CDP within ${secs}s — check the browser window didn't fail to navigate, or that port ${port} isn't blocked.`
+      );
+    }
+  }
+
+  const CHART_CHECK_ATTEMPTS = 5;
+  const CHART_CHECK_DELAY_MS = 2000;
+  let lastState = null;
+
+  for (let i = 0; i < CHART_CHECK_ATTEMPTS; i++) {
+    try {
+      const state = await evaluate(`
+        (function() {
+          var result = { symbol: null, resolution: null, apiAvailable: false, signInVisible: false };
+          try {
+            var chart = window.TradingViewApi._activeChartWidgetWV.value();
+            result.symbol = chart.symbol();
+            result.resolution = chart.resolution();
+            result.apiAvailable = !!result.symbol;
+          } catch(e) { result.apiError = e.message; }
+          try {
+            var signIn = document.querySelector('[data-name="header-user-menu-sign-in"]')
+              || Array.from(document.querySelectorAll('button, [role="button"]')).find(function(b) {
+                   return b.offsetParent !== null && /sign in|log in/i.test(b.textContent.trim());
+                 });
+            result.signInVisible = !!signIn;
+          } catch(e) { /* DOM scan best-effort */ }
+          return result;
+        })()
+      `);
+      lastState = state;
+      if (state && state.apiAvailable && state.symbol && !state.signInVisible) {
+        return { ready: true, method, symbol: state.symbol, resolution: state.resolution, port };
+      }
+    } catch (e) {
+      lastState = { error: e.message };
+    }
+    if (i < CHART_CHECK_ATTEMPTS - 1) await new Promise(r => setTimeout(r, CHART_CHECK_DELAY_MS));
+  }
+
+  const reason = lastState?.signInVisible
+    ? 'a sign-in prompt is visible — the browser profile is signed out'
+    : lastState?.apiAvailable === false
+      ? `the TradingView chart API never became available (${lastState.apiError || lastState.error || 'chart may not have finished loading'})`
+      : `unexpected state: ${JSON.stringify(lastState)}`;
+  throw new Error(`TradingView loaded but isn't ready — ${reason}. Log into the browser window if needed, then retry.`);
 }
 
 async function waitForCdp(cdpPort, attempts = 15) {
@@ -305,10 +384,10 @@ async function launchBrowserFallback({ cdpPort, killFirst, platform, packageId }
 
   if (killFirst) {
     try {
-      execSync(
-        `powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | ` +
-        `Where-Object { $_.CommandLine -like '*${profileDir.replace(/\\/g, '\\\\')}*' } | ` +
-        `ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"`,
+      execFileSync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command',
+          `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${profileDir.replace(/\\/g, '\\\\')}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`],
         { timeout: 8000 }
       );
       await new Promise(r => setTimeout(r, 1000));
